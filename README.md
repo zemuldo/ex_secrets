@@ -9,7 +9,7 @@ Install by adding `ex_secrets` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_secrets, "~> 0.3.0"}
+    {:ex_secrets, "~> 0.5"}
   ]
 end
 ```
@@ -60,6 +60,37 @@ iex(5)> ExSecrets.get("FOO")
 nil
 iex(7)>
 ```
+
+### Fetch a secret, with errors
+
+`get/2` returns `nil` when anything goes wrong. `fetch/2` tells you why, and
+`fetch!/2` raises, which suits secrets an application cannot start without:
+
+```elixir
+iex> ExSecrets.fetch("DB_PASSWORD", provider: :google_secret_manager)
+{:ok, "..."}
+iex> ExSecrets.fetch("NOPE", provider: :google_secret_manager)
+{:error, :not_found}
+iex> ExSecrets.fetch!("DB_PASSWORD", provider: :google_secret_manager)
+"..."
+```
+
+Reasons never contain a secret value or a token.
+
+### Several providers in order
+
+Pass a list to try providers in order, for example while moving secrets from
+environment variables to a secret manager one at a time:
+
+```elixir
+ExSecrets.fetch!("DB_PASSWORD", provider: [:google_secret_manager, :system_env])
+```
+
+The next provider is tried only when the secret does not exist
+(`:not_found`). Any other failure, such as permission denied or a network
+error, is returned at once, so a broken secret manager never silently falls
+back to an old environment value. When the secret manager answers and the
+environment still holds the same key, a warning says the variable can be removed.
 
 ### Set Secret
 
@@ -129,9 +160,77 @@ Using certificate. You can use `client_certificate_path` or `client_certificate_
   }
   ```
 
-  Google Secret Manager
+### Google Secret Manager
 
-  Using service account. You can use `service_account_credentials` or `service_account_credentials_path`. See Azure keyvault provider section for more details
+Four ways to sign in. The first three need no long-lived key.
+
+**Workload Identity Federation on Fly.io.** The machine asks the Fly API
+(the `/.fly/api` socket) for a short-lived OIDC token, and Google's Security
+Token Service exchanges it for an access token:
+
+```elixir
+config :ex_secrets, :providers, %{
+  google_secret_manager: %{
+    project_id: "my-project",
+    workload_identity: %{
+      audience:
+        "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/my-pool/providers/my-provider",
+      subject_token: :fly
+    }
+  }
+}
+```
+
+Create a workload identity pool with an OIDC provider whose issuer is
+`https://oidc.fly.io/<your-org>`, then grant `roles/secretmanager.secretAccessor`
+on each secret to the principal for the app, for example
+`principalSet://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/my-pool/attribute.app_id/<fly app id>`
+with an attribute mapping `attribute.app_id=assertion.app_id`.
+
+Other token sources for `subject_token`: `{:file, path}`, `{:env, "NAME"}`,
+`{:url, url, headers}` (each with an optional `{:json, "field"}` format) or a
+zero-arity function. Add `service_account: "reader@my-project.iam.gserviceaccount.com"`
+to impersonate a service account instead of granting the federated principal directly.
+
+**A credentials file**, either a Workload Identity Federation configuration
+(`gcloud iam workload-identity-pools create-cred-config`, `"type": "external_account"`)
+or a service account key:
+
+```elixir
+google_secret_manager: %{project_id: "my-project", credentials_path: "/etc/gcp/creds.json"}
+```
+
+**The metadata server** on Compute Engine, Cloud Run, GKE or Cloud Functions:
+
+```elixir
+google_secret_manager: %{project_id: "my-project", metadata_server: true}
+```
+
+**Naming and other options:**
+
+```elixir
+google_secret_manager: %{
+  project_id: "my-project",
+  metadata_server: true,
+  # ExSecrets.get("DB_PASSWORD") reads the secret "my-app--DB_PASSWORD"
+  secret_name: "my-app--{name}",
+  # single keys mapped elsewhere; wins over secret_name
+  secret_names: %{"SHARED_KEY" => "shared--SHARED_KEY"},
+  version: "latest",          # or a version number or alias
+  location: "europe-west1",   # regional secrets (optional)
+  retries: 3,                 # transport errors, 429 and 5xx
+  retry_backoff_ms: 250
+}
+```
+
+Secret ids must match `[A-Za-z0-9_-]{1,255}`. The payload's CRC32C is checked
+on every read, and each read emits `[:ex_secrets, :google_secret_manager, :access]`
+telemetry (secret id and result, never the value). Access tokens are cached
+until a minute before they expire, also for secrets read in `config/runtime.exs`
+before the application starts.
+
+A service account key with `service_account_credentials` or
+`service_account_credentials_path` still works; `project_id` then defaults to the key's project:
 
 ```elixir
   config :ex_secrets, :providers, %{

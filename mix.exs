@@ -4,14 +4,15 @@ defmodule ExSecrets.MixProject do
   def project do
     [
       app: :ex_secrets,
-      version: "0.4.0",
+      version: "0.5.0",
       elixir: "~> 1.13",
       build_embedded: Mix.env() == :prod,
       start_permanent: Mix.env() == :prod,
       description: description(),
       package: package(),
       deps: deps(),
-      docs: docs()
+      docs: docs(),
+      test_ignore_filters: [&String.starts_with?(&1, "test/support/")]
     ]
   end
 

@@ -64,6 +64,20 @@ defmodule ExSecrets do
     end
   end
 
+  def get(key, provider: providers, default_value: default_value) when is_list(providers) do
+    case fetch(key, provider: providers) do
+      {:ok, value} -> value
+      {:error, _} -> default_value
+    end
+  end
+
+  def get(key, provider: providers) when is_list(providers) do
+    case fetch(key, provider: providers) do
+      {:ok, value} -> value
+      {:error, _} -> nil
+    end
+  end
+
   def get(key, provider: provider, default_value: default_value) do
     with value when is_nil(value) <- Cache.get(key),
          fetch <- SecretFetchLimiter.allow(key, ExSecrets, :get_using_provider, [key, provider]),
@@ -194,6 +208,111 @@ defmodule ExSecrets do
     else
       _ -> nil
     end
+  end
+
+  @doc """
+  Fetches a secret, returning `{:ok, value}` or `{:error, reason}`.
+
+  Unlike `get/2`, a failure is not turned into `nil`: a secret that does not
+  exist is `{:error, :not_found}`, and a provider failure (permission denied,
+  network, bad configuration) comes back as its own reason. Reasons never
+  contain secret values.
+
+  Options:
+
+    * `:provider` — a provider name, or a list tried in order. The next
+      provider is tried only when the secret is `:not_found`; any other error
+      is returned at once, so a broken remote provider never silently falls
+      back to a stale local value. When a remote provider answers and
+      `:system_env` later in the list also has the key, a warning is logged so
+      the leftover environment variable can be removed. Defaults to the first
+      configured provider.
+
+  ## Examples
+
+      iex> System.put_env("EX_SECRETS_FETCH_DOC", "value")
+      :ok
+      iex> ExSecrets.fetch("EX_SECRETS_FETCH_DOC", provider: :system_env)
+      {:ok, "value"}
+      iex> ExSecrets.fetch("EX_SECRETS_FETCH_DOC_MISSING", provider: :system_env)
+      {:error, :not_found}
+      iex> System.delete_env("EX_SECRETS_FETCH_DOC")
+      :ok
+  """
+  @spec fetch(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def fetch(key, opts \\ []) do
+    providers =
+      opts
+      |> Keyword.get(:provider, get_any_provider())
+      |> List.wrap()
+
+    case Cache.get(key) do
+      nil -> fetch_in_order(key, providers, :not_found)
+      value -> {:ok, value}
+    end
+  end
+
+  @doc """
+  Like `fetch/2`, but returns the value or raises
+  `ExSecrets.Exceptions.SecretNotAvailable`. Use it for secrets the
+  application cannot run without, so a release fails at boot instead of
+  starting with a missing credential.
+  """
+  @spec fetch!(String.t(), keyword()) :: String.t()
+  def fetch!(key, opts \\ []) do
+    case fetch(key, opts) do
+      {:ok, value} -> value
+      {:error, reason} -> raise ExSecrets.Exceptions.SecretNotAvailable, key: key, reason: reason
+    end
+  end
+
+  defp fetch_in_order(_key, [], last_reason), do: {:error, last_reason}
+
+  defp fetch_in_order(key, [provider | rest], _last_reason) do
+    case SecretFetchLimiter.allow(key, ExSecrets, :fetch_using_provider, [key, provider]) do
+      {:ok, value} ->
+        warn_if_shadowed(key, provider, rest)
+        {:ok, Cache.pass_by(key, value)}
+
+      {:error, :not_found} ->
+        fetch_in_order(key, rest, :not_found)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Internal function for fetching a secret with one provider, for caching and
+  rate limiting. Do not rely on this function.
+  """
+  def fetch_using_provider(key, provider) do
+    with module when is_atom(module) <- Resolver.call(provider),
+         {:module, module} <- Code.ensure_loaded(module) do
+      if function_exported?(module, :fetch, 1),
+        do: module.fetch(key),
+        else: get_as_fetch(module, key)
+    else
+      _ -> {:error, {:unknown_provider, provider}}
+    end
+  end
+
+  defp get_as_fetch(module, key) do
+    case module.get(key) do
+      nil -> {:error, :not_found}
+      value -> {:ok, value}
+    end
+  end
+
+  defp warn_if_shadowed(key, provider, rest) do
+    if provider != :system_env and :system_env in rest and System.get_env(key) != nil do
+      Logger.warning(
+        "ExSecrets: #{inspect(key)} came from #{inspect(provider)} but is also set in the " <>
+          "environment; the environment value is ignored and can be removed"
+      )
+    end
+
+    :ok
   end
 
   @doc """

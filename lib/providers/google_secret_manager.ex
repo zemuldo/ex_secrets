@@ -1,309 +1,345 @@
 defmodule ExSecrets.Providers.GoogleSecretManager do
   @moduledoc """
-  Google Secret Manager provider provides secrets from an Google Secret Manager through a rest API.
+  Reads (and writes) secrets in Google Secret Manager over its REST API.
 
-  ### Configuration
+  ## Signing in
 
-  Using the Service Account Credentials File
-  ```
-  Application.put_env(:ex_secrets, :providers, %{
-      google_secret_manager: %{
-        service_account_credentials_path: ".temp/cred.json"
-      }
-    })
+  Pick one; see `ExSecrets.Google.Auth` for details.
 
-  ```
+  Workload Identity Federation from a Fly.io machine, with no key file at all:
 
-  Using the json file contents
-
-  ```
-  Application.put_env(:ex_secrets, :providers, %{
-      google_secret_manager: %{
-        service_account_credentials: %{
-        "type" => "service_account",
-        "project_id" => "project-id",
-        "private_key_id" => "keyid",
-        "private_key" => "-----BEGIN PRIVATE KEY-----...-----END PRIVATE KEY-----\n",
-        "client_email" => "secretaccess@project-id.iam.gserviceaccount.com",
-        "client_id" => "client-id",
-        "auth_uri" => "https://accounts.google.com/o/oauth2/auth",
-        "token_uri" => "https://oauth2.googleapis.com/token",
-        "auth_provider_x509_cert_url" => "https://www.googleapis.com/oauth2/v1/certs",
-        "client_x509_cert_url" => "https://www.googleapis.com/robot/v1/metadata/x509/secretaccess%40project-id.iam.gserviceaccount.com",
-        "universe_domain" => "googleapis.com"
+      config :ex_secrets, :providers, %{
+        google_secret_manager: %{
+          project_id: "my-project",
+          workload_identity: %{
+            audience:
+              "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/my-pool/providers/my-provider",
+            subject_token: :fly
+          }
         }
       }
-    })
-  ```
 
-  CRC32C Verification
+  `subject_token` can also be `{:file, path}`, `{:env, name}`, `{:url, url, headers}`
+  or a function (see `ExSecrets.Google.SubjectToken`). Add
+  `service_account: "reader@my-project.iam.gserviceaccount.com"` to impersonate
+  a service account instead of granting the federated identity directly.
 
-  When google returns the CRC32C value, the provider will verify the value with the data returned from the API. If the values do not match, the provider will return an error.
-  The provider uses the crc32cer library https://hex.pm/packages/crc32cer to verify the CRC32C value.
+  A credentials file, either a service account key or a Workload Identity
+  Federation configuration from `gcloud iam workload-identity-pools create-cred-config`:
+
+      google_secret_manager: %{project_id: "my-project", credentials_path: "/etc/gcp/creds.json"}
+
+  The metadata server on Compute Engine, Cloud Run or GKE:
+
+      google_secret_manager: %{project_id: "my-project", metadata_server: true}
+
+  The older `service_account_credentials:` and `service_account_credentials_path:`
+  keys still work; with a service account key, `project_id` defaults to the key's project.
+
+  ## Naming
+
+  By default `ExSecrets.get("DB_PASSWORD")` reads the secret `DB_PASSWORD`.
+
+    * `secret_name: "my-app--{name}"` maps every key through a template.
+    * `secret_names: %{"SECRET_KEY_BASE" => "shared--SECRET_KEY_BASE"}` maps
+      single keys and wins over the template.
+    * `version: "latest"` (default), a version number or an alias.
+    * `location: "europe-west1"` uses regional secrets and the regional endpoint.
+
+  Secret ids must match `[A-Za-z0-9_-]{1,255}`; anything else is refused before
+  a request is made.
+
+  ## Behaviour
+
+    * `fetch/1` returns `{:ok, value}` or `{:error, reason}` where reason is
+      `:not_found`, `:permission_denied`, `:unauthenticated`,
+      `{:http_error, status}`, `{:transport_error, reason}`,
+      `{:token_error, reason}`, `:checksum_mismatch`, `:invalid_response`,
+      `:invalid_secret_name` or `:not_configured`. Reasons never contain a
+      secret value or a token. `get/1` returns the value or `nil`.
+    * Transport errors, 429 and 5xx are retried (`retries: 3`,
+      `retry_backoff_ms: 250`); 401 drops the cached token and retries once;
+      403 and 404 are returned at once.
+    * Every payload's CRC32C is checked when Google sends one.
+    * Each read emits `[:ex_secrets, :google_secret_manager, :access]`
+      telemetry with `%{duration: native_time}` and
+      `%{secret: id, result: :ok | {:error, reason}}`.
   """
 
   use ExSecrets.Providers.Base
 
+  require Logger
+
+  alias ExSecrets.Google.Auth
+  alias ExSecrets.Google.Http
   alias ExSecrets.Utils.Config
+  alias ExSecrets.Utils.Crc32c
 
   @process_name :ex_secrets_google_secret_manager
-  @token_headers %{"Content-Type" => "application/x-www-form-urlencoded"}
-  @token_uri "https://oauth2.googleapis.com/token"
+  @global_endpoint "https://secretmanager.googleapis.com"
+  @secret_id ~r/\A[A-Za-z0-9_-]{1,255}\z/
+  @version ~r/\A[A-Za-z0-9_-]{1,63}\z/
+  @project ~r/\A[a-z0-9][a-z0-9-]{0,62}\z/
+  @location ~r/\A[a-z0-9-]{1,63}\z/
 
-  @secrets_base_uri "https://secretmanager.googleapis.com/v1/projects/PROJECT_NAME/secrets/SECRET_NAME/versions/latest:access"
+  @impl GenServer
+  def init(_), do: {:ok, %{}}
 
-  def init(_) do
-    with {:ok, cred} <- get_service_account_credentials(),
-         {:ok, data} <- get_access_token(cred) do
-      {:ok, data |> Map.put("issued_at", get_current_epoch())}
-    else
-      _ ->
-        {:ok, %{}}
-    end
-  end
+  def process_name(), do: @process_name
 
+  @impl ExSecrets.Providers.Behaviour
   def reset() do
-    :ok
+    Auth.clear_cache()
   end
 
+  @impl ExSecrets.Providers.Behaviour
   def get(name) do
-    with process when not is_nil(process) <-
-           GenServer.whereis(@process_name) do
-      GenServer.call(@process_name, {:get, name})
-    else
-      nil ->
-        case get_secret(name, %{}, nil) do
-          {:ok, value, _} -> value
-          _ -> nil
-        end
+    case fetch(name) do
+      {:ok, value} -> value
+      {:error, _} -> nil
     end
   end
 
+  @impl ExSecrets.Providers.Behaviour
+  def fetch(name) do
+    config = config()
+    started = System.monotonic_time()
+
+    result =
+      with {:ok, secret} <- secret_id(name, config),
+           {:ok, base} <- secret_base(config) do
+        version = Map.get(config, :version, "latest")
+
+        if is_binary(version) and Regex.match?(@version, version),
+          do: access("#{base}/secrets/#{secret}/versions/#{version}:access", config),
+          else: {:error, {:invalid_configuration, :version}}
+      end
+
+    report(name, config, result, started)
+    result
+  end
+
+  @impl ExSecrets.Providers.Behaviour
   def set(name, value) do
-    name = name |> String.split("_") |> Enum.join("-")
+    config = config()
 
-    with process when not is_nil(process) <-
-           GenServer.whereis(@process_name) do
-      GenServer.call(@process_name, {:set, name, value})
+    with {:ok, secret} <- secret_id(name, config),
+         {:ok, base} <- secret_base(config),
+         :ok <- create_secret(base, secret, config),
+         :ok <- add_version(base, secret, value, config) do
+      :ok
     else
-      nil ->
-        case set_secret(name, value, %{}, nil) do
-          {:ok, _value, _} ->
-            :ok
-
-          _ ->
-            :error
-        end
+      _ -> :error
     end
   end
 
-  def handle_call({:get, name}, _from, state) do
-    case get_secret(name, state, get_current_epoch()) do
-      {:ok, secret, state} -> {:reply, secret, state}
-      _ -> {:reply, nil, state}
+  # -- reading -----------------------------------------------------------------
+
+  defp access(url, config, retried_auth \\ false) do
+    with {:ok, token} <- Auth.access_token(config) do
+      case Http.get(url, auth(token), http_opts(config)) do
+        {:ok, 200, body} ->
+          decode_payload(body)
+
+        {:ok, 401, _} when not retried_auth ->
+          Auth.invalidate(config)
+          access(url, config, true)
+
+        {:ok, status, _} ->
+          {:error, Http.status_error(status)}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 
-  def handle_call({:set, name, value}, _from, state) do
-    case set_secret(name, value, state, get_current_epoch()) do
-      {:ok, _secret, state} -> {:reply, :ok, state}
-      _ -> {:reply, :error, state}
-    end
-  end
-
-  defp get_secret(
-         name,
-         %{"access_token" => access_token, "issued_at" => issued_at, "expires_in" => expires_in} =
-           state,
-         current_time
-       )
-       when issued_at + expires_in - current_time > 5 do
-    with {:ok, value} <- get_secret_call(name, access_token, state.cred),
-         true <- is_binary(value) do
-      {:ok, value, state}
-    else
-      _ -> {:error, "Failed to get secret"}
-    end
-  end
-
-  defp get_secret(name, state, _) do
-    with {:ok, cred} <- get_service_account_credentials(),
-         {:ok, %{"access_token" => access_token} = new_state} <- get_access_token(cred),
-         {:ok, value} <- get_secret_call(name, access_token, cred) do
-      {:ok, value, state |> Map.merge(new_state)}
-    else
-      _ -> {:error, "Failed to get secret"}
-    end
-  end
-
-  defp set_secret(
-         name,
-         value,
-         %{"access_token" => access_token, "issued_at" => issued_at, "expires_in" => expires_in} =
-           state,
-         current_time
-       )
-       when issued_at + expires_in - current_time > 5 do
-    with {:ok, value} <- set_secret_call(name, value, access_token, state.cred),
-         true <- is_binary(value) do
-      {:ok, value, state}
-    else
-      _ -> {:error, "Failed to get secret"}
-    end
-  end
-
-  defp set_secret(name, value, state, _) do
-    with {:ok, cred} <- get_service_account_credentials(),
-         {:ok, %{"access_token" => access_token} = new_state} <- get_access_token(cred),
-         {:ok, value} <- set_secret_call(name, value, access_token, cred) do
-      {:ok, value, state |> Map.merge(new_state)}
-    else
-      _ -> {:error, "Failed to get secret"}
-    end
-  end
-
-  defp get_secret_call(name, access_token, cred) do
-    client = http_adpater()
-
-    url =
-      @secrets_base_uri
-      |> String.replace("PROJECT_NAME", cred["project_id"])
-      |> String.replace("SECRET_NAME", name)
-
-    with {:ok, %{body: body, status_code: 200}} <-
-           client.get(url, %{"Authorization" => "Bearer #{access_token}"}),
-         {:ok, %{"payload" => %{"data" => data} = payload}} <- Poison.decode(body),
+  defp decode_payload(body) do
+    with {:ok, %{"payload" => %{"data" => data} = payload}} <- Http.decode_json(body),
          {:ok, value} <- Base.decode64(data),
-         true <- verify_crc32c(value, payload["dataCrc32c"]) do
+         :ok <- verify_checksum(value, payload["dataCrc32c"]) do
       {:ok, value}
     else
-      _ -> {:error, "Failed to get secret"}
+      {:error, :checksum_mismatch} -> {:error, :checksum_mismatch}
+      _ -> {:error, :invalid_response}
     end
   end
 
-  defp set_secret_call(name, value, access_token, cred) do
-    client = http_adpater()
+  defp verify_checksum(_value, nil), do: :ok
 
-    payload = %{
-      name: "projects/#{cred["project_id"]}/secrets/#{name}",
-      replication: %{
-        automatic: %{}
-      }
-    }
+  defp verify_checksum(value, expected) do
+    parsed =
+      cond do
+        is_integer(expected) -> {expected, ""}
+        is_binary(expected) -> Integer.parse(expected)
+        true -> :error
+      end
 
-    url =
-      "https://secretmanager.googleapis.com/v1/projects/#{cred["project_id"]}/secrets?secretId=#{name}"
-
-    with {:ok, %{status_code: status}} when status in [200, 409] <-
-           client.post(url, Poison.encode!(payload), %{
-             "Authorization" => "Bearer #{access_token}",
-             "content-type" => "application/json"
-           }),
-         {:ok, %{status_code: 200}} <- set_secret_version_call(name, value, access_token, cred) do
-      {:ok, value}
-    else
-      _ ->
-        {:error, "Failed to create secret"}
+    case parsed do
+      {crc, ""} -> if Crc32c.checksum(value) == crc, do: :ok, else: {:error, :checksum_mismatch}
+      _ -> {:error, :checksum_mismatch}
     end
   end
 
-  defp set_secret_version_call(name, value, access_token, cred) do
-    client = http_adpater()
+  # -- writing -----------------------------------------------------------------
 
-    payload = %{
-      payload: %{
-        data: Base.encode64(value)
-      }
-    }
+  defp create_secret(base, secret, config) do
+    body = if Map.get(config, :location), do: %{}, else: %{replication: %{automatic: %{}}}
 
-    url =
-      "https://secretmanager.googleapis.com/v1/projects/#{cred["project_id"]}/secrets/#{name}:addVersion"
-
-    client.post(
-      url,
-      Poison.encode!(payload),
-      %{
-        "Authorization" => "Bearer #{access_token}",
-        "content-type" => "application/json"
-      },
-      timeout: 30_000
-    )
-  end
-
-  defp get_access_token(cred) do
-    client = http_adpater()
-
-    token_req_body = %{
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion: jwt(cred)
-    }
-
-    with {:ok, %{body: body, status_code: 200}} <-
-           client.post(@token_uri, URI.encode_query(token_req_body), @token_headers),
-         {:ok, data} <- Poison.decode(body) do
-      {:ok, data |> Map.put("issued_at", get_current_epoch())}
-    else
-      _ ->
-        {:error, "Failed to get access token"}
+    with {:ok, token} <- Auth.access_token(config) do
+      case Http.post(
+             "#{base}/secrets?secretId=#{secret}",
+             Poison.encode!(body),
+             json_auth(token),
+             http_opts(config)
+           ) do
+        {:ok, status, _} when status in [200, 409] -> :ok
+        {:ok, status, _} -> {:error, Http.status_error(status)}
+        error -> error
+      end
     end
   end
 
-  defp get_service_account_credentials() do
-    path = Config.provider_config_value(:google_secret_manager, :service_account_credentials_path)
-    cred = Config.provider_config_value(:google_secret_manager, :service_account_credentials)
+  defp add_version(base, secret, value, config) do
+    with {:ok, token} <- Auth.access_token(config) do
+      body =
+        Poison.encode!(%{
+          payload: %{
+            data: Base.encode64(value),
+            dataCrc32c: Integer.to_string(Crc32c.checksum(value))
+          }
+        })
+
+      case Http.post(
+             "#{base}/secrets/#{secret}:addVersion",
+             body,
+             json_auth(token),
+             http_opts(config)
+           ) do
+        {:ok, 200, _} -> :ok
+        {:ok, status, _} -> {:error, Http.status_error(status)}
+        error -> error
+      end
+    end
+  end
+
+  # -- configuration -------------------------------------------------------------
+
+  defp config() do
+    case Config.provider_env(:google_secret_manager) do
+      config when is_map(config) -> config
+      config when is_list(config) -> Map.new(config)
+      _ -> %{}
+    end
+  end
+
+  @doc false
+  def secret_id(name, config) do
+    id =
+      case config |> Map.get(:secret_names, %{}) |> Map.get(name) do
+        nil -> apply_template(Map.get(config, :secret_name, "{name}"), name)
+        mapped -> mapped
+      end
+
+    if is_binary(id) and Regex.match?(@secret_id, id),
+      do: {:ok, id},
+      else: {:error, :invalid_secret_name}
+  end
+
+  defp apply_template(template, name) when is_binary(template) and is_binary(name),
+    do: String.replace(template, "{name}", name)
+
+  defp apply_template(fun, name) when is_function(fun, 1), do: fun.(name)
+  defp apply_template(_, _), do: nil
+
+  defp secret_base(config) do
+    with {:ok, project} <- project_id(config),
+         {:ok, location} <- location(config) do
+      case location do
+        nil ->
+          {:ok, "#{endpoint(config, @global_endpoint)}/v1/projects/#{project}"}
+
+        location ->
+          regional = "https://secretmanager.#{location}.rep.googleapis.com"
+          {:ok, "#{endpoint(config, regional)}/v1/projects/#{project}/locations/#{location}"}
+      end
+    end
+  end
+
+  defp location(config) do
+    case Map.get(config, :location) do
+      nil -> {:ok, nil}
+      location when is_binary(location) -> valid(location, @location, :location)
+      _ -> {:error, {:invalid_configuration, :location}}
+    end
+  end
+
+  defp valid(value, pattern, field) do
+    if Regex.match?(pattern, value),
+      do: {:ok, value},
+      else: {:error, {:invalid_configuration, field}}
+  end
+
+  defp endpoint(config, default),
+    do: config |> Map.get(:endpoint, default) |> String.trim_trailing("/")
+
+  defp project_id(config) do
+    project =
+      case Map.get(config, :project_id) do
+        nil ->
+          case Auth.method(config) do
+            {:ok, {:service_account, creds}} -> creds["project_id"]
+            _ -> nil
+          end
+
+        project ->
+          project
+      end
 
     cond do
-      is_map(cred) ->
-        {:ok, cred}
-
-      is_binary(path) ->
-        get_cred_from_path(path)
-
-      true ->
-        {:error, :no_auth}
+      is_nil(project) -> {:error, :not_configured}
+      is_binary(project) and Regex.match?(@project, project) -> {:ok, project}
+      true -> {:error, {:invalid_configuration, :project_id}}
     end
   end
 
-  defp get_cred_from_path(path) do
-    with {:ok, s} <- File.read(path),
-         {:ok, cred} <- Poison.decode(s) do
-      {:ok, cred}
-    else
-      _ -> {:error, :no_auth}
+  defp auth(token), do: %{"Authorization" => "Bearer " <> token}
+  defp json_auth(token), do: token |> auth() |> Map.put("Content-Type", "application/json")
+
+  defp http_opts(config) do
+    [retries: Map.get(config, :retries, 3), backoff_ms: Map.get(config, :retry_backoff_ms, 250)]
+  end
+
+  defp report(name, config, result, started) do
+    secret =
+      case secret_id(name, config) do
+        {:ok, id} -> id
+        _ -> nil
+      end
+
+    outcome =
+      case result do
+        {:ok, _} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+
+    :telemetry.execute(
+      [:ex_secrets, :google_secret_manager, :access],
+      %{duration: System.monotonic_time() - started},
+      %{secret: secret, result: outcome}
+    )
+
+    case outcome do
+      {:error, :not_found} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "ExSecrets: Google Secret Manager could not read #{inspect(secret || name)}: #{inspect(reason)}"
+        )
+
+      :ok ->
+        :ok
     end
   end
-
-  defp jwt(cred) do
-    t = DateTime.to_unix(DateTime.utc_now())
-
-    signer = Joken.Signer.create("RS256", %{"pem" => cred["private_key"]})
-
-    claims = %{
-      "iss" => cred["client_email"],
-      "sub" => cred["client_email"],
-      "aud" => "https://oauth2.googleapis.com/token",
-      "exp" => t + 1200,
-      "iat" => t,
-      "scope" => "https://www.googleapis.com/auth/cloud-platform"
-    }
-
-    case Joken.encode_and_sign(claims, signer) do
-      {:ok, jwt, _} -> jwt
-      _ -> ""
-    end
-  end
-
-  defp http_adpater() do
-    Application.get_env(:ex_secrets, :http_adapter, HTTPoison)
-  end
-
-  defp get_current_epoch() do
-    System.system_time(:second)
-  end
-
-  def process_name() do
-    @process_name
-  end
-
-  defp verify_crc32c(_, _), do: true
 end
