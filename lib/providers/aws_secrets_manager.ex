@@ -75,7 +75,7 @@ defmodule ExSecrets.Providers.AwsSecretsManager do
   end
 
   defp get_value("{" <> _ = value) do
-    with {:ok, data} <- Jason.decode(value),
+    with {:ok, data} <- Poison.decode(value),
          [key] <- Map.keys(data) do
       data[key]
     else

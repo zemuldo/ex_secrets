@@ -22,7 +22,7 @@ defmodule Utils.AwsRequest do
              headers(secret_name)
            ),
          true <- status_code in [200, 201],
-         {:ok, data} <- Jason.decode(body) do
+         {:ok, data} <- Poison.decode(body) do
       {:ok, data |> Map.get("SecretString")}
     else
       _err ->

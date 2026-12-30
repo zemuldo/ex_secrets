@@ -36,6 +36,9 @@
 
 ### Fixed
 
+- The AWS Secrets Manager provider called `Jason.decode/1`, but Jason is not a
+  dependency of this package, so in applications without Jason every AWS read
+  raised `UndefinedFunctionError`. It now uses Poison, like the other providers.
 - The Google provider crashed on every read that should have used its cached
   token (it read a credentials field the cached state did not hold) and
   restarted, so each read signed in again.
