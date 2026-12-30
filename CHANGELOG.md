@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- **Google Secret Manager without a key file.** The provider can sign in with
+  Workload Identity Federation (`workload_identity:`), exchanging a
+  workload's own OIDC token at Google's Security Token Service, optionally
+  impersonating a service account. Token sources: the Fly.io machine API
+  (`subject_token: :fly`), a file, an environment variable, a URL or a
+  function. Google `external_account` credential files (`credentials_path:`)
+  and the Compute Engine / Cloud Run / GKE metadata server
+  (`metadata_server: true`) work too.
+- `ExSecrets.fetch/2` and `ExSecrets.fetch!/2`: `{:ok, value}` /
+  `{:error, reason}` instead of `nil`, and a raise for required secrets.
+  Reasons never contain values or tokens.
+- `provider:` accepts a list, tried in order. Only `:not_found` moves on to
+  the next provider; a warning is logged when `:system_env` still holds a key
+  a remote provider served.
+- Google options `secret_name` (template or function), `secret_names`,
+  `version`, `location` (regional secrets), `endpoint`, `retries`,
+  `retry_backoff_ms`, and access telemetry.
+- Optional `fetch/1` provider callback.
+
+### Changed
+
+- Google access tokens are cached in `:persistent_term` and shared by all
+  callers, including `config/runtime.exs` before the application starts.
+  The provider no longer signs in when the application boots.
+- Transport errors, 429 and 5xx are retried; a 401 signs in again once.
+- CRC32C payload checks are back, in plain Elixir (no NIF).
+- `ExSecrets.set/3` with Google uses the same secret id as reads. Before, it
+  replaced `_` with `-`, so a secret written with `set` could not be read
+  back with `get`.
+
+### Fixed
+
+- The Google provider crashed on every read that should have used its cached
+  token (it read a credentials field the cached state did not hold) and
+  restarted, so each read signed in again.
+- The Google provider tests never ran (`_text.exs`); they are rewritten.
+
 ## 0.4.0
 
 ### Changed
