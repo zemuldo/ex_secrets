@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- **Read another version of a secret.** `ExSecrets.fetch/2` and `fetch!/2`
+  take `version:`, a version number or an alias such as `"previous"`, read
+  instead of the provider's configured version. Each version is cached on its
+  own, so reading `"previous"` never replaces the cached current value. This
+  lets a verifier accept the old and the new value of a key while a rotation is
+  under way, without a second secret.
+- Providers may implement `fetch/2` (name, options). Google Secret Manager
+  does; providers without versions are skipped for a versioned read, as if
+  they did not have the secret.
+- Google Secret Manager: a disabled or destroyed version is
+  `{:error, :disabled}` (it was `{:error, {:http_error, 400}}`) and, like
+  `:not_found`, is not logged as a warning. Access telemetry metadata carries
+  `version`.
+
 ## 0.5.0
 
 ### Added

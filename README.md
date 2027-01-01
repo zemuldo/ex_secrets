@@ -9,7 +9,7 @@ Install by adding `ex_secrets` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_secrets, "~> 0.5"}
+    {:ex_secrets, "~> 0.6"}
   ]
 end
 ```

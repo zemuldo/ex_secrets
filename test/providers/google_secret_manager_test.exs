@@ -483,6 +483,107 @@ defmodule ExSecrets.Providers.GoogleSecretManagerTest do
       refute log =~ "old"
     end
 
+    test "version: reads another version, cached apart from the current value" do
+      expect_sts()
+
+      expect(GoogleHTTPMock, :get, fn url, _ ->
+        assert url == "#{@sm}/secrets/my-app--EXS_V_CACHE/versions/latest:access"
+        ok(secret_body("new"))
+      end)
+
+      expect(GoogleHTTPMock, :get, fn url, _ ->
+        assert url == "#{@sm}/secrets/my-app--EXS_V_CACHE/versions/previous:access"
+        ok(secret_body("old"))
+      end)
+
+      expect(GoogleHTTPMock, :get, fn url, _ ->
+        assert url == "#{@sm}/secrets/my-app--EXS_V_CACHE/versions/3:access"
+        ok(secret_body("three"))
+      end)
+
+      gsm = [provider: :google_secret_manager]
+      assert ExSecrets.fetch("EXS_V_CACHE", gsm) == {:ok, "new"}
+      assert ExSecrets.fetch("EXS_V_CACHE", gsm ++ [version: "previous"]) == {:ok, "old"}
+      assert ExSecrets.fetch("EXS_V_CACHE", gsm ++ [version: 3]) == {:ok, "three"}
+
+      # All three now come from the cache: no further requests, and "previous"
+      # did not replace the current value.
+      assert ExSecrets.fetch("EXS_V_CACHE", gsm) == {:ok, "new"}
+      assert ExSecrets.get("EXS_V_CACHE", gsm) == "new"
+      assert ExSecrets.fetch("EXS_V_CACHE", gsm ++ [version: "previous"]) == {:ok, "old"}
+      assert ExSecrets.fetch("EXS_V_CACHE", gsm ++ [version: "3"]) == {:ok, "three"}
+    end
+
+    test "a disabled version and a missing alias are quiet errors, and are not cached" do
+      expect_sts()
+
+      expect(GoogleHTTPMock, :get, fn _, _ ->
+        {:ok,
+         %{
+           status_code: 400,
+           body:
+             ~s({"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Secret Version [x/versions/1] is in DISABLED state."}})
+         }}
+      end)
+
+      expect(GoogleHTTPMock, :get, fn _, _ ->
+        {:ok,
+         %{
+           status_code: 404,
+           body:
+             ~s({"error":{"code":404,"status":"NOT_FOUND","message":"has no alias [previous]"}})
+         }}
+      end)
+
+      expect(GoogleHTTPMock, :get, fn _, _ -> status(400) end)
+
+      log =
+        capture_log(fn ->
+          assert ExSecrets.fetch("EXS_V_ERRORS", provider: :google_secret_manager, version: 1) ==
+                   {:error, :disabled}
+
+          assert ExSecrets.fetch("EXS_V_ERRORS",
+                   provider: :google_secret_manager,
+                   version: "previous"
+                 ) == {:error, :not_found}
+
+          # Any other 400 is still an HTTP error, and is logged with the version.
+          assert ExSecrets.fetch("EXS_V_ERRORS", provider: :google_secret_manager, version: "2") ==
+                   {:error, {:http_error, 400}}
+        end)
+
+      refute log =~ "disabled"
+      refute log =~ "not_found"
+      assert log =~ ~s|"my-app--EXS_V_ERRORS" (version 2)|
+    end
+
+    test "providers without versions are skipped for a versioned read" do
+      System.put_env("EXS_LIST_KEY", "from-env")
+      expect_sts()
+      expect(GoogleHTTPMock, :get, fn _, _ -> status(404) end)
+
+      assert ExSecrets.fetch("EXS_LIST_KEY",
+               provider: [:google_secret_manager, :system_env],
+               version: "previous"
+             ) == {:error, :not_found}
+
+      assert ExSecrets.fetch("EXS_LIST_KEY", provider: :system_env, version: "previous") ==
+               {:error, :not_found}
+    end
+
+    test "an invalid version is refused before any request" do
+      assert ExSecrets.fetch("EXS_V_INVALID", provider: :google_secret_manager, version: "") ==
+               {:error, {:invalid_option, :version}}
+
+      assert ExSecrets.fetch("EXS_V_INVALID", provider: :google_secret_manager, version: 0) ==
+               {:error, {:invalid_option, :version}}
+
+      capture_log(fn ->
+        assert GoogleSecretManager.fetch("X", version: "../../other") ==
+                 {:error, {:invalid_configuration, :version_option}}
+      end)
+    end
+
     test "fetch! raises without revealing anything" do
       expect_sts()
       expect(GoogleHTTPMock, :get, fn _, _ -> status(403) end)

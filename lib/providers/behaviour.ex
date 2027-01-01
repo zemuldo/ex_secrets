@@ -22,5 +22,12 @@ defmodule ExSecrets.Providers.Behaviour do
   """
   @callback fetch(String.t()) :: {:ok, String.t()} | {:error, term()}
 
-  @optional_callbacks fetch: 1
+  @doc """
+  Like `fetch/1`, with options. Providers that keep versions take `version:`
+  (a number or an alias). Optional: `ExSecrets.fetch/2` skips a provider
+  without it when a version is asked for, as if the secret were not there.
+  """
+  @callback fetch(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+
+  @optional_callbacks fetch: 1, fetch: 2
 end
