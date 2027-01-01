@@ -227,6 +227,24 @@ defmodule ExSecrets do
       `:system_env` later in the list also has the key, a warning is logged so
       the leftover environment variable can be removed. Defaults to the first
       configured provider.
+    * `:version` — a version number or an alias (for example `"previous"`) to
+      read instead of the provider's configured version. Each version is cached
+      on its own, so reading `"previous"` never replaces the cached current
+      value. Only providers that keep versions (Google Secret Manager) take it;
+      the others are skipped as if they did not have the secret. With Google, a
+      disabled version is `{:error, :disabled}` and a missing alias
+      `{:error, :not_found}`.
+
+  A verifier that must accept the old value of a key while a rotation is under
+  way reads both:
+
+      current = ExSecrets.fetch!("API_TOKEN", provider: :google_secret_manager)
+
+      previous =
+        case ExSecrets.fetch("API_TOKEN", provider: :google_secret_manager, version: "previous") do
+          {:ok, value} -> value
+          {:error, _} -> nil
+        end
 
   ## Examples
 
@@ -246,11 +264,27 @@ defmodule ExSecrets do
       |> Keyword.get(:provider, get_any_provider())
       |> List.wrap()
 
-    case Cache.get(key) do
-      nil -> fetch_in_order(key, providers, :not_found)
-      value -> {:ok, value}
+    with {:ok, version} <- version_option(opts) do
+      case Cache.get(cache_key(key, version)) do
+        nil -> fetch_in_order(key, version, providers, :not_found)
+        value -> {:ok, value}
+      end
     end
   end
+
+  defp version_option(opts) do
+    case Keyword.get(opts, :version) do
+      nil -> {:ok, nil}
+      version when is_integer(version) and version > 0 -> {:ok, Integer.to_string(version)}
+      version when is_binary(version) and version != "" -> {:ok, version}
+      _ -> {:error, {:invalid_option, :version}}
+    end
+  end
+
+  # "@" cannot appear in a secret name, so a versioned entry never collides with
+  # a key of its own.
+  defp cache_key(key, nil), do: key
+  defp cache_key(key, version), do: "#{key}@#{version}"
 
   @doc """
   Like `fetch/2`, but returns the value or raises
@@ -266,16 +300,22 @@ defmodule ExSecrets do
     end
   end
 
-  defp fetch_in_order(_key, [], last_reason), do: {:error, last_reason}
+  defp fetch_in_order(_key, _version, [], last_reason), do: {:error, last_reason}
 
-  defp fetch_in_order(key, [provider | rest], _last_reason) do
-    case SecretFetchLimiter.allow(key, ExSecrets, :fetch_using_provider, [key, provider]) do
+  defp fetch_in_order(key, version, [provider | rest], _last_reason) do
+    entry = cache_key(key, version)
+
+    case SecretFetchLimiter.allow(entry, ExSecrets, :fetch_using_provider, [
+           key,
+           provider,
+           version
+         ]) do
       {:ok, value} ->
-        warn_if_shadowed(key, provider, rest)
-        {:ok, Cache.pass_by(key, value)}
+        if is_nil(version), do: warn_if_shadowed(key, provider, rest)
+        {:ok, Cache.pass_by(entry, value)}
 
       {:error, :not_found} ->
-        fetch_in_order(key, rest, :not_found)
+        fetch_in_order(key, version, rest, :not_found)
 
       {:error, reason} ->
         {:error, reason}
@@ -286,12 +326,23 @@ defmodule ExSecrets do
   Internal function for fetching a secret with one provider, for caching and
   rate limiting. Do not rely on this function.
   """
-  def fetch_using_provider(key, provider) do
+  def fetch_using_provider(key, provider, version \\ nil) do
     with module when is_atom(module) <- Resolver.call(provider),
          {:module, module} <- Code.ensure_loaded(module) do
-      if function_exported?(module, :fetch, 1),
-        do: module.fetch(key),
-        else: get_as_fetch(module, key)
+      cond do
+        not is_nil(version) and function_exported?(module, :fetch, 2) ->
+          module.fetch(key, version: version)
+
+        # A provider without versions does not have this one.
+        not is_nil(version) ->
+          {:error, :not_found}
+
+        function_exported?(module, :fetch, 1) ->
+          module.fetch(key)
+
+        true ->
+          get_as_fetch(module, key)
+      end
     else
       _ -> {:error, {:unknown_provider, provider}}
     end

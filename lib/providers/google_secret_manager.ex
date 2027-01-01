@@ -43,7 +43,8 @@ defmodule ExSecrets.Providers.GoogleSecretManager do
     * `secret_name: "my-app--{name}"` maps every key through a template.
     * `secret_names: %{"SECRET_KEY_BASE" => "shared--SECRET_KEY_BASE"}` maps
       single keys and wins over the template.
-    * `version: "latest"` (default), a version number or an alias.
+    * `version: "latest"` (default), a version number or an alias. One read can
+      ask for another version: `ExSecrets.fetch(key, version: "previous")`.
     * `location: "europe-west1"` uses regional secrets and the regional endpoint.
 
   Secret ids must match `[A-Za-z0-9_-]{1,255}`; anything else is refused before
@@ -54,7 +55,8 @@ defmodule ExSecrets.Providers.GoogleSecretManager do
     * `fetch/1` returns `{:ok, value}` or `{:error, reason}` where reason is
       `:not_found`, `:permission_denied`, `:unauthenticated`,
       `{:http_error, status}`, `{:transport_error, reason}`,
-      `{:token_error, reason}`, `:checksum_mismatch`, `:invalid_response`,
+      `{:token_error, reason}`, `:disabled` (the version is disabled or
+      destroyed), `:checksum_mismatch`, `:invalid_response`,
       `:invalid_secret_name` or `:not_configured`. Reasons never contain a
       secret value or a token. `get/1` returns the value or `nil`.
     * Transport errors, 429 and 5xx are retried (`retries: 3`,
@@ -101,22 +103,45 @@ defmodule ExSecrets.Providers.GoogleSecretManager do
   end
 
   @impl ExSecrets.Providers.Behaviour
-  def fetch(name) do
+  def fetch(name), do: fetch(name, [])
+
+  @doc """
+  Like `fetch/1`, with options:
+
+    * `version:` a version number or an alias (`"previous"`) to read instead of
+      the configured `version` (`"latest"` by default). A disabled or destroyed
+      version is `{:error, :disabled}`; a version or alias that does not exist is
+      `{:error, :not_found}`.
+  """
+  @impl ExSecrets.Providers.Behaviour
+  def fetch(name, opts) when is_list(opts) do
     config = config()
     started = System.monotonic_time()
+    version = version(opts, config)
 
     result =
       with {:ok, secret} <- secret_id(name, config),
-           {:ok, base} <- secret_base(config) do
-        version = Map.get(config, :version, "latest")
-
-        if is_binary(version) and Regex.match?(@version, version),
-          do: access("#{base}/secrets/#{secret}/versions/#{version}:access", config),
-          else: {:error, {:invalid_configuration, :version}}
+           {:ok, base} <- secret_base(config),
+           {:ok, version} <- version do
+        access("#{base}/secrets/#{secret}/versions/#{version}:access", config)
       end
 
-    report(name, config, result, started)
+    report(name, version, config, result, started)
     result
+  end
+
+  defp version(opts, config) do
+    {value, field} =
+      case Keyword.fetch(opts, :version) do
+        {:ok, value} -> {value, :version_option}
+        :error -> {Map.get(config, :version, "latest"), :version}
+      end
+
+    value = if is_integer(value) and value > 0, do: Integer.to_string(value), else: value
+
+    if is_binary(value) and Regex.match?(@version, value),
+      do: {:ok, value},
+      else: {:error, {:invalid_configuration, field}}
   end
 
   @impl ExSecrets.Providers.Behaviour
@@ -145,14 +170,24 @@ defmodule ExSecrets.Providers.GoogleSecretManager do
           Auth.invalidate(config)
           access(url, config, true)
 
-        {:ok, status, _} ->
-          {:error, Http.status_error(status)}
+        {:ok, status, body} ->
+          {:error, access_error(status, body)}
 
         {:error, reason} ->
           {:error, reason}
       end
     end
   end
+
+  # A disabled or destroyed version: 400 with status FAILED_PRECONDITION.
+  defp access_error(400, body) do
+    case Http.decode_json(body) do
+      {:ok, %{"error" => %{"status" => "FAILED_PRECONDITION"}}} -> :disabled
+      _ -> Http.status_error(400)
+    end
+  end
+
+  defp access_error(status, _body), do: Http.status_error(status)
 
   defp decode_payload(body) do
     with {:ok, %{"payload" => %{"data" => data} = payload}} <- Http.decode_json(body),
@@ -310,12 +345,14 @@ defmodule ExSecrets.Providers.GoogleSecretManager do
     [retries: Map.get(config, :retries, 3), backoff_ms: Map.get(config, :retry_backoff_ms, 250)]
   end
 
-  defp report(name, config, result, started) do
+  defp report(name, version, config, result, started) do
     secret =
       case secret_id(name, config) do
         {:ok, id} -> id
         _ -> nil
       end
+
+    version = with {:ok, version} <- version, do: version, else: (_ -> nil)
 
     outcome =
       case result do
@@ -326,20 +363,26 @@ defmodule ExSecrets.Providers.GoogleSecretManager do
     :telemetry.execute(
       [:ex_secrets, :google_secret_manager, :access],
       %{duration: System.monotonic_time() - started},
-      %{secret: secret, result: outcome}
+      %{secret: secret, version: version, result: outcome}
     )
 
     case outcome do
-      {:error, :not_found} ->
+      # Expected states, not faults: a missing secret or alias, and a version
+      # switched off at the end of a rotation.
+      {:error, reason} when reason in [:not_found, :disabled] ->
         :ok
 
       {:error, reason} ->
         Logger.warning(
-          "ExSecrets: Google Secret Manager could not read #{inspect(secret || name)}: #{inspect(reason)}"
+          "ExSecrets: Google Secret Manager could not read #{inspect(secret || name)}" <>
+            "#{version_note(version)}: #{inspect(reason)}"
         )
 
       :ok ->
         :ok
     end
   end
+
+  defp version_note(version) when version in [nil, "latest"], do: ""
+  defp version_note(version), do: " (version #{version})"
 end
